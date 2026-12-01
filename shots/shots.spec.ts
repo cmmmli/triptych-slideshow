@@ -18,6 +18,42 @@ test('start', async ({ page }) => {
   await shot(page, 'start');
 });
 
+test('start-recent', async ({ page }) => {
+  await page.goto('/');
+  // 最近のフォルダを、開いた時刻と枚数をずらして IndexedDB に入れておく
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const now = Date.now();
+    const recentDirs = await Promise.all(
+      (
+        [
+          ['wallpapers', 0.05, 128],
+          ['ref-portrait', 2, 64],
+          ['2026-11 shoot', 26, 312],
+          ['very-long-folder-name-from-some-camera-export-0001', 24 * 5, 9],
+        ] as const
+      ).map(async ([name, hours, count]) => ({
+        dir: await root.getDirectoryHandle(name, { create: true }),
+        at: now - hours * 3600e3,
+        count,
+      })),
+    );
+    const db = await new Promise<IDBDatabase>((res) => {
+      const open = indexedDB.open('triptych', 1);
+      open.onsuccess = () => res(open.result);
+    });
+    await new Promise((res) => {
+      const tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(recentDirs, 'recentDirs');
+      tx.oncomplete = res;
+    });
+    db.close();
+  });
+  await page.reload();
+  await page.locator('#recent').waitFor();
+  await shot(page, 'start-recent');
+});
+
 test('start-url', async ({ page }) => {
   await page.goto('/');
   await page.getByText('画像の URL から再生').click();

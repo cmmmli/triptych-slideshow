@@ -79,6 +79,80 @@
       .hint {
         font-size: 13px;
       }
+      #recent {
+        width: min(420px, 100%);
+      }
+      #recent h2 {
+        margin: 0 0 6px;
+        font-size: 13px;
+        font-weight: normal;
+        color: #aaa;
+        text-align: left;
+      }
+      #recentList {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        border-radius: 8px;
+        overflow: hidden;
+        background: #1a1a1a;
+      }
+      #recentList li {
+        display: flex;
+      }
+      #recentList li + li {
+        border-top: 1px solid #000;
+      }
+      #recentList li:hover {
+        background: #262626;
+      }
+      #recentList li:first-child {
+        background: #2f6fed;
+      }
+      #recentList li:first-child:hover {
+        background: #3a78f0;
+      }
+      .recent-open {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        padding: 10px 14px;
+        border: none;
+        background: none;
+        color: #eee;
+        font: inherit;
+        font-size: 15px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .recent-name {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .recent-meta {
+        flex-shrink: 0;
+        color: #888;
+        font-size: 12px;
+      }
+      .recent-remove {
+        padding: 0 14px;
+        border: none;
+        background: none;
+        color: #777;
+        font-size: 16px;
+        cursor: pointer;
+      }
+      #recentList li:first-child .recent-meta,
+      #recentList li:first-child .recent-remove {
+        color: #d4e1ff;
+      }
+      #recentList li .recent-remove:hover {
+        color: #fff;
+      }
       #urlBox {
         width: min(640px, 100%);
         color: #aaa;
@@ -359,17 +433,18 @@
     <div id="start">
       <h1>Triptych Slideshow</h1>
       <p>画像フォルダをここにドロップするか、選択してください</p>
+      <section id="recent" aria-labelledby="recentTitle" hidden>
+        <h2 id="recentTitle">最近のフォルダ</h2>
+        <ul id="recentList"></ul>
+      </section>
       <div class="buttons">
-        <button type="button" class="btn" id="lastButton" hidden>
-          前回のフォルダ「<span id="lastName"></span>」を開く
-        </button>
         <button type="button" class="btn" id="dirButton">フォルダを選択</button>
         <button type="button" class="btn secondary" id="fileButton">ファイルを選択</button>
       </div>
       <p class="hint" id="legacyHint" hidden>
         開けないフォルダ（/Applications の中など）は<button type="button" class="link" id="legacyButton">
           従来の方法で選択</button
-        >（前回のフォルダは覚えません）
+        >（最近のフォルダには残りません）
       </p>
       <input type="file" id="dirInput" webkitdirectory multiple hidden />
       <input type="file" id="fileInput" accept="image/*" multiple hidden />
@@ -578,10 +653,13 @@
         return true;
       }
 
-      // ---------- 前回のフォルダ（File System Access API、Chrome / Edge のみ） ----------
+      // ---------- 最近のフォルダ（File System Access API、Chrome / Edge のみ） ----------
 
       const supportsHandles = 'showDirectoryPicker' in window;
-      let lastDir = null;
+      const RECENT_MAX = 5;
+      // { dir: ハンドル, at: 最後に開いた時刻, count: そのときの枚数 }[]。新しい順。
+      // 以前の版から引き継いだ「前回のフォルダ」は at / count が null
+      let recentDirs = [];
 
       // フォルダのハンドルは localStorage に入らないので IndexedDB に保存する
       function idb(mode, fn) {
@@ -605,11 +683,82 @@
         });
       }
 
-      function showLastDir(dir) {
-        lastDir = dir;
-        $('lastName').textContent = dir.name;
-        $('lastButton').hidden = false;
-        $('dirButton').classList.add('secondary');
+      const relTime = new Intl.RelativeTimeFormat('ja', { numeric: 'auto' });
+      function timeAgo(t) {
+        const s = (Date.now() - t) / 1000;
+        for (const [unit, sec] of [
+          ['day', 86400],
+          ['hour', 3600],
+          ['minute', 60],
+        ]) {
+          if (s >= sec) return relTime.format(-Math.floor(s / sec), unit);
+        }
+        return 'たった今';
+      }
+
+      function el(tag, props) {
+        return Object.assign(document.createElement(tag), props);
+      }
+
+      function renderRecent() {
+        $('recentList').replaceChildren(
+          ...recentDirs.map((r) => {
+            const meta = [r.count != null && `${r.count} 枚`, r.at != null && timeAgo(r.at)].filter(Boolean);
+            const open = el('button', { type: 'button', className: 'recent-open' });
+            open.append(
+              el('span', { className: 'recent-name', textContent: r.dir.name }),
+              el('span', { className: 'recent-meta', textContent: meta.join(' · ') }),
+            );
+            open.addEventListener('click', () => openRecent(r));
+            const label = `「${r.dir.name}」を一覧から消す`;
+            const remove = el('button', { type: 'button', className: 'recent-remove', textContent: '×', title: label });
+            remove.setAttribute('aria-label', label);
+            remove.addEventListener('click', () => removeRecent(r));
+            const li = el('li');
+            li.append(open, remove);
+            return li;
+          }),
+        );
+        $('recent').hidden = !recentDirs.length;
+        $('dirButton').classList.toggle('secondary', recentDirs.length > 0);
+      }
+
+      function saveRecent() {
+        idb('readwrite', (s) => {
+          s.delete('lastDir'); // 以前の版の保存先
+          return s.put(recentDirs, 'recentDirs');
+        }).catch(() => {});
+      }
+
+      async function loadRecent() {
+        try {
+          let saved = await idb('readonly', (s) => s.get('recentDirs'));
+          if (!saved) {
+            const last = await idb('readonly', (s) => s.get('lastDir'));
+            saved = last ? [{ dir: last, at: null, count: null }] : [];
+          }
+          recentDirs = saved;
+          renderRecent();
+        } catch {}
+      }
+      // 読み込み前に開いたフォルダで一覧を上書きしないよう、追加はこれを待ってから行う
+      const recentLoaded = supportsHandles ? loadRecent() : Promise.resolve();
+
+      async function addRecent(dir, count) {
+        await recentLoaded;
+        const rest = [];
+        for (const r of recentDirs) {
+          if (!(await r.dir.isSameEntry(dir).catch(() => false))) rest.push(r);
+        }
+        recentDirs = [{ dir, at: Date.now(), count }, ...rest].slice(0, RECENT_MAX);
+        renderRecent();
+        saveRecent();
+      }
+
+      function removeRecent(r) {
+        recentDirs = recentDirs.filter((x) => x !== r);
+        renderRecent();
+        saveRecent();
       }
 
       async function readDirHandle(root, dir, prefix, out) {
@@ -633,8 +782,7 @@
           return false;
         }
         if (!setFiles(out, dir)) return true;
-        showLastDir(dir);
-        idb('readwrite', (s) => s.put(dir, 'lastDir')).catch(() => {});
+        await addRecent(dir, files.length);
         return true;
       }
 
@@ -704,28 +852,24 @@
         await openDirHandle(dir);
       }
 
-      async function openLastDir() {
-        if (!lastDir) return;
+      async function openRecent({ dir }) {
         // 許可はページを開き直すと切れることが多いので、クリック（ユーザー操作）の中で取り直す
         let perm;
         try {
-          perm = await lastDir.queryPermission({ mode: 'read' });
-          if (perm !== 'granted') perm = await lastDir.requestPermission({ mode: 'read' });
+          perm = await dir.queryPermission({ mode: 'read' });
+          if (perm !== 'granted') perm = await dir.requestPermission({ mode: 'read' });
         } catch {
-          toast('前回のフォルダを開けませんでした');
+          toast('フォルダを開けませんでした');
           return;
         }
         if (perm !== 'granted') {
           toast('フォルダへのアクセスが許可されませんでした');
           return;
         }
-        await openDirHandle(lastDir);
+        await openDirHandle(dir);
       }
 
       if (supportsHandles) {
-        idb('readonly', (s) => s.get('lastDir'))
-          .then((dir) => dir && showLastDir(dir))
-          .catch(() => {});
         // showDirectoryPicker は /Applications や ~/Library などシステム扱いの場所を開けないので、従来の方法も残す
         $('legacyHint').hidden = false;
       }
@@ -794,7 +938,6 @@
         setFiles(out);
       });
 
-      $('lastButton').addEventListener('click', openLastDir);
       $('dirButton').addEventListener('click', openFolder);
       $('fileButton').addEventListener('click', () => $('fileInput').click());
       for (const id of ['dirInput', 'fileInput']) {
@@ -832,7 +975,7 @@
         const entries = items.map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
         const dropped = [...e.dataTransfer.files];
 
-        // フォルダを1つだけドロップした場合は、ハンドルとして開いて「前回のフォルダ」にする
+        // フォルダを1つだけドロップした場合は、ハンドルとして開いて「最近のフォルダ」に入れる
         if (handles.length === 1 && handles[0]) {
           const h = await handles[0].catch(() => null);
           if (h?.kind === 'directory' && (await openDirHandle(h, { quiet: true }))) return;
@@ -1392,6 +1535,7 @@
         hist = [];
         histPos = -1;
         stage.innerHTML = '';
+        renderRecent(); // 「〇分前」を今の時刻で出し直す
         $('start').classList.remove('hidden');
       }
 
