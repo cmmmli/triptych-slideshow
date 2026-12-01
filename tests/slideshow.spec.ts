@@ -18,12 +18,12 @@ test.describe('読み込み', () => {
     expect(s).not.toContain(null);
   });
 
-  test('Esc で最初の画面に戻り、「前回のフォルダ」から開き直せる', async ({ page }) => {
+  test('Esc で最初の画面に戻り、「最近のフォルダ」から開き直せる', async ({ page }) => {
     await setup(page);
     await page.keyboard.press('Escape');
     await expect(page.locator('#start')).toBeVisible();
 
-    await page.getByRole('button', { name: '前回のフォルダ「photos」を開く' }).click();
+    await page.locator('.recent-open', { hasText: 'photos' }).click();
     await expect(page.locator('#start')).toBeHidden();
     await expect(toast(page)).toHaveText('8 枚の画像を読み込みました');
   });
