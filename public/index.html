@@ -1088,6 +1088,7 @@
       async function pick(exclude, accept) {
         const wantPortrait = settings.mode === 3 && settings.portraitOnly;
         const rejected = [];
+        const tried = new Set(); // 合わなかった画像。一巡をまたぐと同じ画像をまた引くので、重複を除いて数える
         try {
           for (let t = 0; t < 60; t++) {
             if (!files.length) return -1; // 読み込み中に最初の画面へ戻った
@@ -1097,7 +1098,10 @@
             if (wantPortrait && f.h <= f.w) continue;
             if (accept && !accept(f)) {
               rejected.push(i);
-              if (rejected.length >= 15) return null;
+              tried.add(i);
+              // 15 枚試すか、出せる画像を全部試しても合わなければ諦める
+              if (tried.size >= 15 || files.every((g, j) => !usableFile(g) || exclude.has(j) || tried.has(j)))
+                return null;
               continue;
             }
             return i;
