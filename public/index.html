@@ -228,8 +228,16 @@
         opacity: 0;
         transition: opacity 0.6s ease;
       }
+      /* はみ出した部分は枠で切り抜く。拡大中に動かして見られるよう、画像側では切り抜かない */
       #stage.cover .slot img {
         object-fit: cover;
+        overflow: visible;
+      }
+      .slot.zoomed {
+        cursor: grab;
+      }
+      .slot.zoomed:active {
+        cursor: grabbing;
       }
       .slot img.show {
         opacity: 1;
@@ -478,6 +486,14 @@
           <td>その枠だけ入れ替え</td>
         </tr>
         <tr>
+          <td>ホイール / ピンチ</td>
+          <td>カーソル下の画像を拡大 / 縮小（拡大中はスライドが止まり、ドラッグで表示位置を移動）</td>
+        </tr>
+        <tr>
+          <td><kbd>0</kbd> <kbd>Esc</kbd></td>
+          <td>拡大を等倍に戻す</td>
+        </tr>
+        <tr>
           <td><kbd>1</kbd> <kbd>3</kbd></td>
           <td>1枚表示 / 3枚横並び</td>
         </tr>
@@ -603,7 +619,7 @@
 
       let files = []; // { name, url, w, h, bad, del, marked }
       let bag = []; // 次に出す候補（末尾から pop）
-      let slots = []; // { el, imgs, front, cur, token, cap }
+      let slots = []; // { el, imgs, front, cur, token, cap, zoom }
       let hist = []; // 各スロットの画像 index の配列
       let histPos = -1;
       let playing = true;
@@ -1160,24 +1176,31 @@
         stage.innerHTML = '';
         slots = [];
         selSlot = -1;
+        slotResize.disconnect();
         for (let k = 0; k < settings.mode; k++) {
           const el = document.createElement('div');
           el.className = 'slot';
           const imgs = [new Image(), new Image()];
+          for (const img of imgs) img.draggable = false; // 拡大中のドラッグを、画像ファイルのドラッグにしない
           const cap = document.createElement('div');
           cap.className = 'cap';
           const badge = document.createElement('div');
           badge.className = 'badge';
           badge.textContent = '削除候補';
           el.append(...imgs, cap, badge);
-          const slot = { el, imgs, front: 0, cur: undefined, token: 0, cap };
+          const slot = { el, imgs, front: 0, cur: undefined, token: 0, cap, zoom: null };
+          const pressedZoomed = enableZoom(slot);
           // 編集モード中はクリックやマウスを乗せると選択し、画像は入れ替えない
-          el.addEventListener('click', () => (editing ? select(k) : replaceSlot(k)));
+          el.addEventListener('click', () => {
+            if (editing) select(k);
+            else if (!slot.zoom && !pressedZoomed()) replaceSlot(k);
+          });
           el.addEventListener('mousemove', () => {
             if (editing && selSlot !== k) select(k);
           });
           stage.append(el);
           slots.push(slot);
+          slotResize.observe(el);
         }
         applyClasses();
         hist = [];
@@ -1213,6 +1236,7 @@
         const token = ++slot.token;
         if (i === null) {
           return () => {
+            setZoom(slot, null, { keepImage: true });
             for (const img of slot.imgs) img.classList.remove('show');
             slot.el.classList.add('empty');
             slot.cur = null;
@@ -1225,6 +1249,8 @@
         } catch {}
         if (token !== slot.token) return null;
         return () => {
+          setZoom(slot, null, { keepImage: true });
+          back.style.transform = '';
           back.classList.add('show');
           slot.imgs[slot.front].classList.remove('show');
           slot.front = 1 - slot.front;
@@ -1245,6 +1271,7 @@
         const commits = await Promise.all(slots.map((s, k) => prepare(s, state[k])));
         if (!validState(state)) return;
         for (const commit of commits) commit?.();
+        for (const s of slots) setZoom(s, null);
         updateBadges();
         select(selSlot); // 選択中の枠が空になったら近くの画像に移す
         // 各枠の幅：混ぜて並べるときは画像の比率、それ以外は均等
@@ -1323,11 +1350,109 @@
 
       function schedule() {
         clearTimeout(timer);
-        if (!playing || editing || !files.length) return;
+        if (!playing || editing || zoomed() || !files.length) return;
         timer = setTimeout(async () => {
           await step(1);
           schedule();
         }, settings.interval * 1000);
+      }
+
+      // ---------- 拡大 ----------
+      // 枠の大きさは変えず、中の画像だけを拡大する。
+      // slot.zoom は { s: 倍率, u, v: 枠の中央に来る画像上の位置（0〜1） }。等倍のときは null
+
+      const MAX_ZOOM = 8;
+      const zoomed = () => slots.some((s) => s.zoom);
+
+      // 枠の大きさと、等倍で表示したときの画像の大きさ（埋める表示では枠より大きい）
+      function zoomBox(slot) {
+        // clientWidth は整数に丸められ、倍率が高いと端のズレが目立つので使わない
+        const r = slot.el.getBoundingClientRect();
+        const W = r.width - slot.el.clientLeft * 2;
+        const H = r.height;
+        const { naturalWidth: nw, naturalHeight: nh } = slot.imgs[slot.front];
+        if (!nw || !nh) return { W, H, w: W, h: H };
+        const k = (settings.fit === 'cover' ? Math.max : Math.min)(W / nw, H / nh);
+        return { W, H, w: nw * k, h: nh * k };
+      }
+
+      // zoom に null を渡すと等倍に戻す。画像の端より外には動かさない。
+      // keepImage: 入れ替わって消えていく画像を、拡大したままフェードアウトさせる
+      function setZoom(slot, zoom, { keepImage = false } = {}) {
+        if (!slot.zoom && !zoom) return;
+        const img = slot.imgs[slot.front];
+        if (zoom) {
+          const { W, H, w, h } = zoomBox(slot);
+          const clamp = (pos, view, size) => {
+            const half = view / 2 / size;
+            return half >= 0.5 ? 0.5 : Math.min(1 - half, Math.max(half, pos));
+          };
+          const { s } = zoom;
+          const u = clamp(zoom.u, W, w * s);
+          const v = clamp(zoom.v, H, h * s);
+          zoom = { s, u, v };
+          img.style.transform = `translate(${(0.5 - u) * w * s}px, ${(0.5 - v) * h * s}px) scale(${s})`;
+        } else if (!keepImage) img.style.transform = '';
+        slot.zoom = zoom;
+        slot.el.classList.toggle('zoomed', !!zoom);
+      }
+
+      function resetZoom() {
+        for (const s of slots) setZoom(s, null);
+        schedule();
+      }
+
+      // 枠の大きさや表示方法が変わったら、同じ場所が見えるように位置を計算し直す
+      function refreshZoom() {
+        for (const s of slots) if (s.zoom) setZoom(s, s.zoom);
+      }
+      const slotResize = new ResizeObserver(refreshZoom);
+
+      function onWheel(slot, e) {
+        e.preventDefault(); // ピンチでページ全体が拡大されるのも防ぐ
+        if (busy || !isImage(slot.cur) || !e.deltaY) return;
+        // ピンチは ctrlKey 付きの wheel として届く。1回の量が小さいので効きを強くする
+        const px = e.deltaY * (e.deltaMode ? 16 : 1);
+        const amount = e.ctrlKey ? Math.max(-30, Math.min(30, px)) * 0.01 : px * 0.002;
+        const was = slot.zoom || { s: 1, u: 0.5, v: 0.5 };
+        const s = Math.min(MAX_ZOOM, was.s * Math.exp(-amount));
+        if (s <= 1.001) {
+          setZoom(slot, null);
+        } else {
+          // カーソルの下にある画像上の位置が動かないようにする
+          const { W, H, w, h } = zoomBox(slot);
+          const r = slot.el.getBoundingClientRect();
+          const dx = e.clientX - r.left - slot.el.clientLeft - W / 2;
+          const dy = e.clientY - r.top - slot.el.clientTop - H / 2;
+          const d = 1 / was.s - 1 / s;
+          setZoom(slot, { s, u: was.u + (dx / w) * d, v: was.v + (dy / h) * d });
+        }
+        schedule(); // 拡大中は止まり、等倍に戻すと元の再生状態に戻る
+      }
+
+      // 枠でホイールとドラッグを受け付ける。
+      // 直前にボタンを押した時点で拡大中だったかを返す関数を返す（ドラッグ中に等倍に戻しても、離したときに入れ替えないため）
+      function enableZoom(slot) {
+        const { el } = slot;
+        let pressed = false;
+        let last = null;
+        el.addEventListener('wheel', (e) => onWheel(slot, e), { passive: false });
+        el.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) return;
+          pressed = !!slot.zoom;
+          if (!pressed) return;
+          last = { x: e.clientX, y: e.clientY };
+          el.setPointerCapture(e.pointerId); // 枠の外に出ても動かし続けられるようにする
+        });
+        el.addEventListener('pointermove', (e) => {
+          if (!last || !slot.zoom) return;
+          const { w, h } = zoomBox(slot);
+          const { s, u, v } = slot.zoom;
+          setZoom(slot, { s, u: u - (e.clientX - last.x) / (w * s), v: v - (e.clientY - last.y) / (h * s) });
+          last = { x: e.clientX, y: e.clientY };
+        });
+        el.addEventListener('lostpointercapture', () => (last = null));
+        return () => pressed;
       }
 
       // ---------- 編集モード ----------
@@ -1610,6 +1735,9 @@
             setEditing(!editing);
             toast(editing ? '編集モード' : '編集モードを終了');
             break;
+          case '0':
+            resetZoom();
+            break;
           case '1':
             setMode(1);
             break;
@@ -1636,6 +1764,7 @@
             settings.fit = settings.fit === 'contain' ? 'cover' : 'contain';
             saveSettings();
             applyClasses();
+            refreshZoom();
             toast(settings.fit === 'cover' ? '埋める（トリミング）' : '全体表示');
             break;
           case 'p':
@@ -1693,6 +1822,7 @@
           case 'Escape':
             // 開いているものから順に閉じる。フルスクリーン中の Esc は toggleFullscreen でここに届くようにしている
             if (help.classList.contains('show')) help.classList.remove('show');
+            else if (zoomed()) resetZoom();
             else if (editing) {
               setEditing(false);
               toast('編集モードを終了');
