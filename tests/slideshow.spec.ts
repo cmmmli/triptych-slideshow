@@ -193,6 +193,37 @@ test.describe('表示モード', () => {
     }
   });
 
+  test('一巡の境目で縦長が残り少なくても、並び全体は作り直さない', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.addInitScript(() =>
+      localStorage.setItem('triptych-settings', JSON.stringify({ interval: 120, portraitOnly: false, shuffle: false })),
+    );
+    await page.route('https://example.com/**', (route) => {
+      const [w, h] = route.request().url().includes('/l') ? [400, 300] : [300, 400];
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"/>`,
+      });
+    });
+    // 横長10枚の後に縦長3枚。縦長を探す間に、同じ横長を一巡の前後で2回ずつ飛ばすことになる。
+    // フォルダだと読み込む順番が決まらないので、順番どおりに読む URL で開く
+    const names = [...Array.from({ length: 10 }, (_, i) => `l${i}.svg`), 'p0.svg', 'p1.svg', 'p2.svg'];
+    await page.goto('/');
+    await page.getByText('画像の URL から再生').click();
+    await page.locator('#urlInput').fill(names.map((n) => `https://example.com/${n}`).join('\n'));
+    await page.getByRole('button', { name: 'URL で再生' }).click();
+    await expect(page.locator('.slot img.show').first()).toBeVisible();
+
+    let prev = await settle(page);
+    expect(prev.filter(Boolean)).toHaveLength(2);
+    for (let n = 0; n < 8; n++) {
+      await page.keyboard.press('ArrowRight');
+      const cur = await changedFrom(page, prev);
+      expect(cur.filter((name, k) => prev[k] !== null && name !== prev[k])).toHaveLength(1);
+      prev = cur;
+    }
+  });
+
   test('Z / G / I で見た目の設定を切り替える', async ({ page }) => {
     await setup(page);
     const stage = page.locator('#stage');
